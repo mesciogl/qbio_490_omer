@@ -1,0 +1,98 @@
+
+---
+title: "Intro to Methylation Part 1"
+author: "Andrew Fletcher"
+date: "11/05/26"
+updated: "11/05/26"
+---
+
+```{r setup}
+# Change to your directory
+ knitr::opts_knit$set(root.dir = normalizePath("/home1/aafletch/490_cluster/analysis_data/"))
+```
+
+
+#Package Download and Data-cleaning
+```{r}
+if (!require("sesameData", quietly = TRUE))
+BiocManager::install("sesameData")
+
+if (!require("sesame", quietly = TRUE))
+BiocManager::install("sesame")
+
+if (!require("limma", quietly = TRUE))
+BiocManager::install("limma")
+```
+
+
+# Load in all necessary packages
+```{r}
+library(TCGAbiolinks)
+library(sesame)
+library(sesameData)
+library(limma)
+library(ggplot2)
+```
+
+
+```{r}
+unzip("methylation_data.zip")
+list.files(pattern = "\\.csv$")
+```
+
+```{r}
+methylation_clinical <- read.csv('brca_methylation_clinical_data.csv', row.names = 1) #reading CSV files
+betas <- read.csv('brca_methylation_betas_data.csv', row.names=1)
+cpg_sites <- read.csv('brca_methylation_cpg_sites_data.csv', row.names = 1)
+```
+
+```{r}
+#Keeping primary and metastatic tumors
+
+keep_mask <- methylation_clinical$definition %in% c("Metastatic", "Primary solid Tumor")
+methylation_clinical <- methylation_clinical[keep_mask,]
+betas_clean <- betas[, keep_mask]
+methylation_clinical$metastatic <- methylation_clinical$definition == "Metastatic"
+
+
+#fitting linear models using a "target value"
+mval <- t(apply(betas_clean, 1, function(x) log2(x/(1-x)))) 
+#mvalue is another statistic for methylation, centered at 0 and ranges from -1 to 1
+#this step will take a few seconds to run
+```
+
+
+```{r}
+design <- model.matrix(~ metastatic, data = methylation_clinical)
+fit <- lmFit(mval, design)
+fit2 <- eBayes(fit)
+```
+
+```{r}
+# Extracting model into dataframe
+dat <- data.frame(foldchange = fit[["coefficients"]][,2], logPvalue =  -log10(p.adjust(fit2[["p.value"]][,2],method='BY')), geneName = cpg_sites$gene)
+dat$threshold <- as.factor(abs(dat$foldchange) < 1)
+
+# Visualization
+cols <- c("TRUE" = "grey", "FALSE" = "blue")
+ggplot(data=dat, aes(x=foldchange, y = logPvalue)) +
+  geom_point(alpha=.2, size=0.6) +
+  scale_colour_manual(values = cols) +
+  geom_vline(xintercept = 1, colour="#990000", linetype="dashed") + 
+  geom_vline(xintercept = - 1, colour="#990000", linetype="dashed") +
+  geom_hline(yintercept = 2, colour = "#990000", linetype="dashed") +
+  theme(legend.position="none") +
+  xlab("Fold Change") +
+  ylab("-log10 p value") +
+  theme_bw() +
+  theme(legend.position = "none")
+
+# Saving results to a .csv file
+write.csv(dat, "methylation_results_metastatic.csv")
+```
+```{r}
+pdf("CPG Methylation volcano plot.pdf")
+```
+
+# 3-4 sentence analysis of the plot:
+This volano plot shows more statistical signifigance in the negative direction. This means that metastatic samples appear much less methalated than primary tumor samples. A small number of CPGs are both in the positive range and pass the cutoff. The ones that pass the cutoff on the left side show signifigance that they are less methylated in metastatic samples with statistical signifigance. 

@@ -1,0 +1,181 @@
+---
+title: "GBM Mid-Project Deliverable: Transcriptomics (Copy Number vs. Expression)"
+output: html_document
+date: "2026-11-23"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+```{r}
+knitr::opts_knit$set(root.dir = normalizePath("/Users/rianmao/490_cluster/analysis_data"))
+
+```
+```{r}
+if (!require("TCGAbiolinks", quietly = TRUE))
+  BiocManager::install("TCGAbiolinks")
+if (!require("SummarizedExperiment", quietly = TRUE))
+  BiocManager::install("SummarizedExperiment")
+if (!require("ggplot2", quietly = TRUE))
+  install.packages("ggplot2")
+
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(ggplot2)
+```
+```{r}
+rna_query <- GDCquery(project = "TCGA-GBM",
+                      data.category = "Transcriptome Profiling",
+                      data.type = "Gene Expression Quantification",
+                      workflow.type = "STAR - Counts")
+GDCdownload(rna_query)
+rna_se <- GDCprepare(rna_query)
+```
+```{r}
+cnv_query <- GDCquery(project = "TCGA-GBM",
+                      data.category = "Copy Number Variation",
+                      data.type = "Gene Level Copy Number")
+table(getResults(cnv_query)$analysis_workflow_type)
+```
+```{r}
+cnv_query <- GDCquery(project = "TCGA-GBM",
+                      data.category = "Copy Number Variation",
+                      data.type = "Gene Level Copy Number",
+                      workflow.type = "ASCAT3")
+GDCdownload(cnv_query)
+cnv_se <- GDCprepare(cnv_query)
+```
+```{r}
+saveRDS(rna_se, "gbm_rna_se.rds")
+saveRDS(cnv_se, "gbm_cnv_se.rds")
+```
+```{r}
+rna_se <- readRDS("gbm_rna_se.rds")
+cnv_se <- readRDS("gbm_cnv_se.rds")
+```
+```{r}
+rna_clinical <- as.data.frame(rna_se@colData)
+rna_genes <- as.data.frame(rna_se@rowRanges)
+rna_tpm <- as.data.frame(rna_se@assays@data$tpm_unstrand)
+
+rownames(rna_tpm) <- rna_genes$gene_id
+colnames(rna_tpm) <- rna_clinical$barcode
+```
+```{r}
+cnv_genes <- as.data.frame(cnv_se@rowRanges@elementMetadata)
+cnv_values <- as.data.frame(cnv_se@assays@data$copy_number)
+
+rownames(cnv_values) <- cnv_genes$gene_id
+colnames(cnv_values) <- colnames(cnv_se)
+```
+```{r}
+dim(rna_tpm)       
+dim(cnv_values)   
+head(colnames(cnv_values))
+```
+```{r}
+grep("IDH|purity", colnames(rna_clinical), value = TRUE)
+table(rna_clinical$paper_IDH.status, useNA = "ifany")
+summary(rna_clinical$paper_ABSOLUTE.purity)
+```
+```{r}
+cohort_mask <- rna_clinical$definition == "Primary solid Tumor" &
+               rna_clinical$paper_IDH.status %in% "WT" &
+               !is.na(rna_clinical$paper_ABSOLUTE.purity)
+rna_clinical <- rna_clinical[cohort_mask, ]
+rna_tpm <- rna_tpm[, cohort_mask]
+```
+
+```{r}
+colnames(rna_tpm) <- substr(colnames(rna_tpm), 1, 12)
+colnames(cnv_values) <- substr(colnames(cnv_values), 1, 12)
+
+rna_clinical$patient <- substr(rna_clinical$barcode, 1, 12)
+first_sample_mask <- !duplicated(colnames(rna_tpm))
+rna_tpm <- rna_tpm[, first_sample_mask]
+rna_clinical <- rna_clinical[first_sample_mask, ]
+cnv_values <- cnv_values[, !duplicated(colnames(cnv_values))]
+```
+
+```{r}
+shared_patients <- intersect(colnames(rna_tpm), colnames(cnv_values))
+shared_genes <- intersect(rownames(rna_tpm), rownames(cnv_values))
+
+rna_tpm <- rna_tpm[shared_genes, shared_patients]
+cnv_values <- cnv_values[shared_genes, shared_patients]
+
+length(shared_patients) 
+identical(colnames(rna_tpm), colnames(cnv_values)) 
+```
+```{r}
+purity <- rna_clinical$paper_ABSOLUTE.purity[match(shared_patients, rna_clinical$patient)]
+sum(is.na(purity))   # must be 0
+```
+```{r}
+rna_log <- log2(rna_tpm + 1)
+```
+
+```{r}
+marker_genes <- c("EGFR", "PDGFRA", "CDK4", "MDM2", "CDKN2A", "PTEN")
+marker_ids <- rna_genes$gene_id[match(marker_genes, rna_genes$gene_name)]
+marker_ids   # 6 IDs; an NA means that name wasn't found
+```
+```{r}
+plot1_df <- data.frame()
+for (i in 1:length(marker_genes)) {
+  gene_df <- data.frame(gene = marker_genes[i],
+                        copy_number = as.numeric(cnv_values[marker_ids[i], ]),
+                        expression = as.numeric(rna_log[marker_ids[i], ]))
+  plot1_df <- rbind(plot1_df, gene_df)
+}
+
+na_mask <- !is.na(plot1_df$copy_number)
+plot1_df$cn_state <- ifelse(plot1_df$copy_number <= 1, "Deletion",
+                     ifelse(plot1_df$copy_number == 2, "Neutral",
+                     ifelse(plot1_df$copy_number <= 4, "Gain", "Amplification")))
+plot1_df$cn_state <- factor(plot1_df$cn_state,
+                            levels = c("Deletion", "Neutral", "Gain", "Amplification"))
+plot1_df$gene <- factor(plot1_df$gene, levels = marker_genes)
+
+table(plot1_df$gene, plot1_df$cn_state)
+plot1_df <- plot1_df[na_mask, ]
+```
+```{r}
+cn_colors <- c("Deletion" = "#3F6EB4", "Neutral" = "#A0A0A0",
+               "Gain" = "#E39AA3", "Amplification" = "#C3515F")
+
+plot1 <- ggplot(plot1_df, aes(x = cn_state, y = expression, fill = cn_state)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 0.8, alpha = 0.4) +
+  facet_wrap(~ gene, nrow = 2, scales = "free_y") +
+  scale_x_discrete(drop = FALSE) +
+  scale_fill_manual(values = cn_colors, drop = FALSE) +
+  labs(fill = "Copy number state") +
+  xlab("Copy number state") +
+  ylab("Expression, log2(TPM + 1)") +
+  ggtitle("Copy number vs. expression for known GBM markers (TCGA-GBM, IDH-wildtype)") +
+  theme_bw() +
+  theme(legend.position = "top", axis.text.x = element_text(angle = 30, hjust = 1))
+plot1
+ggsave("Transcriptomics_Plot1_CN_vs_Expression.png", plot1, width = 12, height = 7)
+```
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

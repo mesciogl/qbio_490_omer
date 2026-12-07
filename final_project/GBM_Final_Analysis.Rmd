@@ -1,0 +1,1126 @@
+---
+title: "QBIO 490 Final Project: Multi-omic analysis of glioblastoma (TCGA-GBM)"
+author: "Omer Mescioglu, Ting Ting Chen, Andrew Fletcher, Rian Mao, Kathlyn Phan"
+output: html_document
+---
+
+
+## Setup
+
+Install anything that's missing, then make the `outputs` and `data` folders. Everything gets saved inside `outputs`.
+
+```{r setup}
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+for (pkg in c("TCGAbiolinks", "SummarizedExperiment", "maftools")) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) BiocManager::install(pkg)
+}
+for (pkg in c("knitr", "dplyr", "ggplot2", "survival", "survminer", "httr", "jsonlite", "ggrepel")) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) install.packages(pkg)
+}
+suppressPackageStartupMessages({
+  library(TCGAbiolinks); library(SummarizedExperiment); library(maftools)
+  library(dplyr); library(ggplot2); library(survival); library(survminer)
+  library(httr); library(jsonlite); library(ggrepel)
+})
+
+# Paths are built from wherever this notebook lives, so nobody's home folder is hardcoded
+project_dir <- normalizePath(getwd())
+output_dir  <- file.path(project_dir, "outputs")
+data_dir    <- file.path(project_dir, "data")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(data_dir,   recursive = TRUE, showWarnings = FALSE)
+knitr::opts_knit$set(root.dir = output_dir)
+```
+
+## Figure 1: Top 20 most mutated genes
+
+Oncoplot of the 20 genes mutated most often in TCGA-GBM tumors (mutation data, MAF).
+
+```{r fig1_oncoplot}
+maf_query <- GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Simple Nucleotide Variation",
+  data.type = "Masked Somatic Mutation",
+  workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking",
+  access = "open"
+)
+
+GDCdownload(maf_query)
+
+maf_data <- GDCprepare(maf_query)
+
+maf_object <- maftools::read.maf(maf = maf_data)
+
+print(maf_object)
+```
+
+## Figure 2: Survival by PTEN and TP53 expression
+
+Kaplan-Meier curves for high vs low expression of two well-known GBM genes, with log-rank p-values.
+
+```{r fig2_km}
+# Survival by PTEN and TP53 expression. Patients are split at each gene's median TPM.
+rna_query_km <- GDCquery(project = "TCGA-GBM",
+                         data.category = "Transcriptome Profiling",
+                         data.type = "Gene Expression Quantification",
+                         workflow.type = "STAR - Counts")
+GDCdownload(rna_query_km, directory = data_dir)
+rna_km <- GDCprepare(rna_query_km, directory = data_dir)
+
+# One primary tumor per patient
+rna_km <- rna_km[, grepl("Primary", rna_km$sample_type)]
+rna_km <- rna_km[, !duplicated(rna_km$patient)]
+clin_km <- as.data.frame(colData(rna_km))
+
+# Dead patients use days to death; everyone else uses their last follow-up
+clin_km$event <- ifelse(clin_km$vital_status == "Dead", 1, 0)
+clin_km$time_months <- as.numeric(ifelse(clin_km$vital_status == "Dead",
+                                         clin_km$days_to_death,
+                                         clin_km$days_to_last_follow_up)) / 30.44
+tpm_km <- assay(rna_km, "tpm_unstrand")
+gene_names_km <- rowData(rna_km)$gene_name
+
+for (g in c("PTEN", "TP53")) {
+  df <- data.frame(time  = clin_km$time_months,
+                   event = clin_km$event,
+                   expr  = as.numeric(tpm_km[which(gene_names_km == g)[1], ]))
+  df <- df[!is.na(df$time) & df$time >= 0, ]
+  df$group <- factor(ifelse(df$expr >= median(df$expr), "High", "Low"),
+                     levels = c("High", "Low"))
+
+  fit  <- survfit(Surv(time, event) ~ group, data = df)
+  test <- survdiff(Surv(time, event) ~ group, data = df)
+  pval <- 1 - pchisq(test$chisq, df = 1)
+
+  p <- ggsurvplot(fit, data = df,
+                  pval = sprintf("Log-rank p = %.3g", pval), pval.coord = c(0, 0.05),
+                  risk.table = TRUE, palette = c("#D55E00", "#0072B2"),
+                  legend.title = paste(g, "expression"),
+                  legend.labs = c("High (>= median)", "Low (< median)"),
+                  xlab = "Time (months)", ylab = "Overall survival probability",
+                  title = paste0("TCGA-GBM: ", g, " expression (median split)"),
+                  ggtheme = theme_classic())
+  png(file.path(output_dir, paste0("Fig2_KM_", g, ".png")), width = 2000, height = 1800, res = 300)
+  print(p)
+  dev.off()
+}
+```
+
+## Figure 3: DNA gains and losses across the genome
+
+Copy-number segments for primary tumors, one per patient, summarized as the share of tumors with a gain or loss at each position. This chunk also downloads the clinical table used later.
+
+```{r fig3_cnv}
+clin_query <- GDCquery(project = "TCGA-GBM",
+                        data.category = "Clinical",
+                        data.type = "Clinical Supplement",
+                        data.format = 'BCR Biotab')
+GDCdownload(clin_query)
+clinical.BCRtab.all <- GDCprepare(clin_query)
+clinic <- clinical.BCRtab.all$clinical_patient_gbm[-c(1,2),]
+
+dim(clinic)
+
+rna_query = GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts"
+)
+
+GDCdownload(rna_query)
+rna_se = GDCprepare(rna_query)
+
+library(TCGAbiolinks)
+
+cnv_query = GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Copy Number Variation"
+)
+
+getResults(cnv_query)
+
+unique(getResults(cnv_query)$data_type)
+
+table(getResults(cnv_query)$data_type)
+
+cnv_results = getResults(cnv_query)
+
+masked_files = cnv_results[
+  cnv_results$data_type == "Masked Copy Number Segment",
+]
+
+head(masked_files)
+
+cnv_masked_query = GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Copy Number Variation",
+  data.type = "Masked Copy Number Segment"
+)
+
+nrow(getResults(cnv_masked_query))
+
+library(dplyr)
+
+cnv_metadata <- getResults(cnv_masked_query)
+
+cnv_primary <- cnv_metadata %>%
+  filter(sample_type == "Primary Tumor")
+
+nrow(cnv_primary)
+length(unique(cnv_primary$cases.submitter_id))
+
+
+cnv_duplicates <- cnv_primary %>%
+  add_count(cases.submitter_id, name = "n_files") %>%
+  filter(n_files > 1) %>%
+  group_by(cases.submitter_id, n_files) %>%
+  summarize(
+    n_samples = n_distinct(sample.submitter_id),
+    sample_ids = paste(unique(sample.submitter_id), collapse = ", "),
+    .groups = "drop"
+  )
+
+print(cnv_duplicates, n = Inf)
+
+cnv_selected = cnv_primary %>%
+  arrange(
+    cases.submitter_id,
+    sample.submitter_id,
+    file_id
+  ) %>%
+  distinct(cases.submitter_id, .keep_all = TRUE)
+
+nrow(cnv_selected)
+
+length(unique(cnv_selected$cases.submitter_id))
+
+cnv_download_query = GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Copy Number Variation",
+  data.type = "Masked Copy Number Segment",
+  barcode = cnv_selected$sample.submitter_id
+)
+
+cnv_download_query$results[[1]] = cnv_download_query$results[[1]][
+    cnv_download_query$results[[1]]$file_id %in% cnv_selected$file_id,
+    , 
+    drop = FALSE
+  ]
+
+stopifnot(
+  nrow(getResults(cnv_download_query)) == nrow(cnv_selected),
+  setequal(getResults(cnv_download_query)$file_id, cnv_selected$file_id)
+)
+
+nrow(getResults(cnv_download_query))
+
+GDCdownload(
+  query = cnv_download_query,
+  method = "api",
+  files.per.chunk = 20
+)
+
+cnv_data = GDCprepare(
+  query = cnv_download_query
+)
+
+dim(cnv_data)
+head(cnv_data)
+
+length(unique(cnv_data$Sample))
+summary(cnv_data$Segment_Mean)
+table(cnv_data$Chromosome)
+
+cnv_auto <- cnv_data %>%
+  filter(as.character(Chromosome) %in% as.character(1:22)) %>%
+  mutate(
+    Chromosome = as.character(Chromosome),
+    Start = as.numeric(Start),
+    End = as.numeric(End),
+    Segment_Mean = as.numeric(Segment_Mean),
+    Sample = as.character(Sample)
+  ) %>%
+  filter(
+    !is.na(Start),
+    !is.na(End),
+    !is.na(Segment_Mean),
+    End >= Start
+  )
+
+gain_threshold <- 0.2
+loss_threshold <- -0.2
+bin_size <- 5e6
+
+dim(cnv_auto)
+length(unique(cnv_auto$Sample))
+
+chr_lengths = cnv_auto %>%
+  group_by(Chromosome) %>%
+  summarize(
+    chr_len = max(End, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(as.integer(Chromosome))
+
+bins_list = lapply(seq_len(nrow(chr_lengths)), function(i) {
+  
+  chr = chr_lengths$Chromosome[i]
+  chr_len = chr_lengths$chr_len[i]
+  
+  starts = seq(1, chr_len, by = bin_size)
+  ends = pmin(starts + bin_size - 1, chr_len)
+  
+  data.frame(
+    Chromosome = chr,
+    bin_id = seq_along(starts),
+    bin_start = starts,
+    bin_end = ends
+  )
+})
+
+bins_df = bind_rows(bins_list)
+
+nrow(bins_df)
+head(bins_df)
+
+first_bin <- floor((cnv_auto$Start - 1) / bin_size) + 1
+last_bin <- floor((cnv_auto$End - 1) / bin_size) + 1
+
+n_bins <- last_bin - first_bin + 1
+
+idx <- rep(seq_len(nrow(cnv_auto)), times = n_bins)
+
+bin_ids <- sequence(n_bins) +
+  rep(first_bin - 1, times = n_bins)
+
+overlap_start <- pmax(
+  cnv_auto$Start[idx],
+  (bin_ids - 1) * bin_size + 1
+)
+
+overlap_end <- pmin(
+  cnv_auto$End[idx],
+  bin_ids * bin_size
+)
+
+overlap_bp <- overlap_end - overlap_start + 1
+
+cnv_expanded <- data.frame(
+  Chromosome = cnv_auto$Chromosome[idx],
+  bin_id = bin_ids,
+  Sample = cnv_auto$Sample[idx],
+  Segment_Mean = cnv_auto$Segment_Mean[idx],
+  overlap_bp = overlap_bp
+)
+
+dim(cnv_expanded)
+head(cnv_expanded)
+
+cnv_bin_sample <- cnv_expanded %>%
+  group_by(Chromosome, bin_id, Sample) %>%
+  summarize(
+    seg_value = weighted.mean(
+      Segment_Mean,
+      w = overlap_bp
+    ),
+    covered_bp = sum(overlap_bp),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    bins_df,
+    by = c("Chromosome", "bin_id")
+  ) %>%
+  mutate(
+    bin_length = bin_end - bin_start + 1,
+    coverage_fraction = covered_bp / bin_length,
+    gain = seg_value >= gain_threshold,
+    loss = seg_value <= loss_threshold
+  )
+
+dim(cnv_bin_sample)
+summary(cnv_bin_sample$coverage_fraction)
+
+n_samples <- length(unique(cnv_auto$Sample))
+
+min_coverage <- 0.80
+
+cnv_bin_sample <- cnv_bin_sample %>%
+  mutate(
+    valid_bin = coverage_fraction >= min_coverage
+  )
+
+cnv_freq <- cnv_bin_sample %>%
+  filter(valid_bin) %>%
+  group_by(Chromosome, bin_id) %>%
+  summarize(
+    n_evaluable = n_distinct(Sample),
+    n_gain = sum(gain, na.rm = TRUE),
+    n_loss = sum(loss, na.rm = TRUE),
+    gain_freq = n_gain / n_evaluable,
+    loss_freq = n_loss / n_evaluable,
+    .groups = "drop"
+  ) %>%
+  left_join(
+    bins_df,
+    by = c("Chromosome", "bin_id")
+  )
+
+n_samples
+summary(cnv_freq$gain_freq)
+summary(cnv_freq$loss_freq)
+summary(cnv_freq$n_evaluable)
+
+chr_offsets <- chr_lengths %>%
+  mutate(
+    offset = c(0, head(cumsum(chr_len), -1))
+  )
+
+cnv_freq <- cnv_freq %>%
+  left_join(chr_offsets, by = "Chromosome") %>%
+  mutate(
+    genomic_pos = offset + (bin_start + bin_end) / 2,
+    loss_freq_neg = -loss_freq
+  ) %>%
+  arrange(as.integer(Chromosome), bin_id)
+
+chr_centers <- chr_offsets %>%
+  mutate(center = offset + chr_len / 2)
+
+head(cnv_freq)
+
+library(ggplot2)
+
+cnv_colors <- c(
+  "DNA Gain" = "#157a6e",
+  "DNA Loss" = "#c03221"
+)
+
+p <- ggplot(cnv_freq, aes(x = genomic_pos)) +
+
+  geom_hline(
+    yintercept = 0,
+    color = "grey40",
+    linewidth = 0.4
+  ) +
+
+  geom_line(
+    aes(y = gain_freq, color = "DNA Gain"),
+    linewidth = 0.8,
+    na.rm = TRUE
+  ) +
+
+  geom_line(
+    aes(y = loss_freq_neg, color = "DNA Loss"),
+    linewidth = 0.8,
+    na.rm = TRUE
+  ) +
+
+  geom_vline(
+    xintercept = chr_offsets$offset,
+    color = "grey75",
+    linetype = "dashed",
+    linewidth = 0.3
+  ) +
+
+  scale_color_manual(
+    name = NULL,
+    values = cnv_colors,
+    breaks = c("DNA Gain", "DNA Loss"),
+    limits = c("DNA Gain", "DNA Loss"),
+    drop = FALSE
+  ) +
+
+  scale_x_continuous(
+    breaks = chr_centers$center,
+    labels = chr_centers$Chromosome
+  ) +
+
+  scale_y_continuous(
+    breaks = seq(-1, 1, by = 0.25),
+    labels = function(x) {
+      paste0(round(abs(x) * 100), "%")
+    },
+    limits = c(-1, 1)
+  ) +
+
+  labs(
+    title = "Frequency of DNA Gains and Losses in GBM",
+    subtitle = paste0(
+      "TCGA-GBM primary tumors (n = ",
+      n_samples, ")"
+    ),
+    x = "Chromosome",
+    y = "Tumors with Alteration (%)"
+  ) +
+
+  theme_minimal(base_size = 13) +
+
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(size = 9)
+  )
+
+print(p)
+
+ggsave(
+  "GBM_CNV_Plot.png",
+  plot = p,
+  width = 14,
+  height = 6,
+  dpi = 300
+)
+```
+
+## Figure 4: Copy number vs expression for known GBM drivers
+
+Box plots of expression (log2 TPM + 1) in each copy-number state for known driver genes.
+
+```{r fig4_cn_vs_expr}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Save all outputs to an "outputs" folder next to this file (no personal paths)
+
+rna_query <- GDCquery(project = "TCGA-GBM",
+                      data.category = "Transcriptome Profiling",
+                      data.type = "Gene Expression Quantification",
+                      workflow.type = "STAR - Counts")
+GDCdownload(rna_query)
+rna_se <- GDCprepare(rna_query)
+
+cnv_query <- GDCquery(project = "TCGA-GBM",
+                      data.category = "Copy Number Variation",
+                      data.type = "Gene Level Copy Number",
+                      workflow.type = "ASCAT3")
+GDCdownload(cnv_query)
+cnv_se <- GDCprepare(cnv_query)
+
+saveRDS(rna_se, "gbm_rna_se.rds")
+saveRDS(cnv_se, "gbm_cnv_se.rds")
+
+rna_se <- readRDS("gbm_rna_se.rds")
+cnv_se <- readRDS("gbm_cnv_se.rds")
+
+rna_clinical <- as.data.frame(rna_se@colData)
+rna_genes <- as.data.frame(rna_se@rowRanges)
+rna_tpm <- as.data.frame(rna_se@assays@data$tpm_unstrand)
+
+rownames(rna_tpm) <- rna_genes$gene_id
+colnames(rna_tpm) <- rna_clinical$barcode
+
+cnv_genes <- as.data.frame(cnv_se@rowRanges@elementMetadata)
+cnv_values <- as.data.frame(cnv_se@assays@data$copy_number)
+
+rownames(cnv_values) <- cnv_genes$gene_id
+colnames(cnv_values) <- colnames(cnv_se)
+
+dim(rna_tpm)       
+dim(cnv_values)   
+head(colnames(cnv_values))
+
+grep("IDH|purity", colnames(rna_clinical), value = TRUE)
+table(rna_clinical$paper_IDH.status, useNA = "ifany")
+summary(rna_clinical$paper_ABSOLUTE.purity)
+
+cohort_mask <- rna_clinical$definition == "Primary solid Tumor" &
+               rna_clinical$paper_IDH.status %in% "WT" &
+               !is.na(rna_clinical$paper_ABSOLUTE.purity)
+rna_clinical <- rna_clinical[cohort_mask, ]
+rna_tpm <- rna_tpm[, cohort_mask]
+
+colnames(rna_tpm) <- substr(colnames(rna_tpm), 1, 12)
+colnames(cnv_values) <- substr(colnames(cnv_values), 1, 12)
+
+rna_clinical$patient <- substr(rna_clinical$barcode, 1, 12)
+first_sample_mask <- !duplicated(colnames(rna_tpm))
+rna_tpm <- rna_tpm[, first_sample_mask]
+rna_clinical <- rna_clinical[first_sample_mask, ]
+cnv_values <- cnv_values[, !duplicated(colnames(cnv_values))]
+
+shared_patients <- intersect(colnames(rna_tpm), colnames(cnv_values))
+shared_genes <- intersect(rownames(rna_tpm), rownames(cnv_values))
+
+rna_tpm <- rna_tpm[shared_genes, shared_patients]
+cnv_values <- cnv_values[shared_genes, shared_patients]
+
+length(shared_patients) 
+identical(colnames(rna_tpm), colnames(cnv_values)) 
+
+purity <- rna_clinical$paper_ABSOLUTE.purity[match(shared_patients, rna_clinical$patient)]
+sum(is.na(purity))   # must be 0
+
+rna_log <- log2(rna_tpm + 1)
+
+marker_genes <- c("EGFR", "PDGFRA", "CDK4", "MDM2", "CDKN2A", "PTEN")
+marker_ids <- rna_genes$gene_id[match(marker_genes, rna_genes$gene_name)]
+marker_ids   # 6 IDs; an NA means that name wasn't found
+
+plot1_df <- data.frame()
+for (i in 1:length(marker_genes)) {
+  gene_df <- data.frame(gene = marker_genes[i],
+                        copy_number = as.numeric(cnv_values[marker_ids[i], ]),
+                        expression = as.numeric(rna_log[marker_ids[i], ]))
+  plot1_df <- rbind(plot1_df, gene_df)
+}
+
+na_mask <- !is.na(plot1_df$copy_number)
+plot1_df$cn_state <- ifelse(plot1_df$copy_number <= 1, "Deletion",
+                     ifelse(plot1_df$copy_number == 2, "Neutral",
+                     ifelse(plot1_df$copy_number <= 4, "Gain", "Amplification")))
+plot1_df$cn_state <- factor(plot1_df$cn_state,
+                            levels = c("Deletion", "Neutral", "Gain", "Amplification"))
+plot1_df$gene <- factor(plot1_df$gene, levels = marker_genes)
+
+table(plot1_df$gene, plot1_df$cn_state)
+plot1_df <- plot1_df[na_mask, ]
+
+cn_colors <- c("Deletion" = "#3F6EB4", "Neutral" = "#A0A0A0",
+               "Gain" = "#E39AA3", "Amplification" = "#C3515F")
+
+plot1 <- ggplot(plot1_df, aes(x = cn_state, y = expression, fill = cn_state)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 0.8, alpha = 0.4) +
+  facet_wrap(~ gene, nrow = 2, scales = "free_y") +
+  scale_x_discrete(drop = FALSE) +
+  scale_fill_manual(values = cn_colors, drop = FALSE) +
+  labs(fill = "Copy number state") +
+  xlab("Copy number state") +
+  ylab("Expression, log2(TPM + 1)") +
+  ggtitle("Copy number vs. expression for known GBM markers (TCGA-GBM, IDH-wildtype)") +
+  theme_bw() +
+  theme(legend.position = "top", axis.text.x = element_text(angle = 30, hjust = 1))
+plot1
+ggsave("Transcriptomics_Plot1_CN_vs_Expression.png", plot1, width = 12, height = 7)
+
+summary(cars)
+
+plot(pressure)
+```
+
+## Figure 5: Genome-wide copy number vs expression correlation
+
+Spearman correlation between copy number and expression for every gene. Genes with rho > 0.5 make up the 54-gene high-priority list used below.
+
+```{r fig5_spearman}
+# Gene-level copy number (ABSOLUTE) and RNA-seq for primary tumors
+rna_q5 <- GDCquery(project = "TCGA-GBM", data.category = "Transcriptome Profiling",
+                   data.type = "Gene Expression Quantification", workflow.type = "STAR - Counts",
+                   sample.type = "Primary Tumor")
+GDCdownload(rna_q5, directory = data_dir)
+rna5 <- GDCprepare(rna_q5, directory = data_dir)
+
+cnv_q5 <- GDCquery(project = "TCGA-GBM", data.category = "Copy Number Variation",
+                   data.type = "Gene Level Copy Number", workflow.type = "ABSOLUTE LiftOver",
+                   sample.type = "Primary Tumor")
+GDCdownload(cnv_q5, directory = data_dir, method = "api", files.per.chunk = 20)
+cnv5 <- GDCprepare(cnv_q5, directory = data_dir)
+
+# Put both tables on the same footing: one column per patient, rows named by Ensembl ID (no version)
+to_patient <- function(x) substr(x, 1, 12)
+expr <- log2(assay(rna5, "tpm_unstrand") + 1)
+cn   <- assay(cnv5, "copy_number")
+rownames(expr) <- sub("\\..*$", "", rownames(rna5))
+rownames(cn)   <- sub("\\..*$", "", rownames(cnv5))
+colnames(expr) <- to_patient(colnames(expr)); expr <- expr[, !duplicated(colnames(expr))]
+colnames(cn)   <- to_patient(colnames(cn));   cn   <- cn[, !duplicated(colnames(cn))]
+
+patients <- intersect(colnames(expr), colnames(cn))
+genes5   <- intersect(rownames(expr), rownames(cn))
+expr <- expr[genes5, patients]; cn <- cn[genes5, patients]
+
+# Gene positions and names come from the RNA annotation
+ann <- as.data.frame(rowRanges(rna5))
+ann$id <- sub("\\..*$", "", ann$gene_id)
+ann <- ann[match(genes5, ann$id), ]
+
+# Drop sex chromosomes and genes that are barely expressed (median TPM below 1)
+keep <- ann$seqnames %in% paste0("chr", 1:22) &
+        apply(expr, 1, median, na.rm = TRUE) >= log2(2)
+expr <- expr[keep, ]; cn <- cn[keep, ]; ann <- ann[keep, ]
+
+# Spearman is used because a few extreme amplifications would distort a Pearson correlation
+rho <- sapply(seq_len(nrow(expr)), function(i)
+  suppressWarnings(cor(expr[i, ], cn[i, ], method = "spearman", use = "complete.obs")))
+
+threshold   <- 0.5
+label_genes <- c("CDKN2A", "PTEN", "AL109917.1", "AC012313.6", "MAPK12")
+
+res <- data.frame(gene_name = ann$gene_name,
+                  chr = as.integer(sub("chr", "", ann$seqnames)),
+                  pos = (ann$start + ann$end) / 2,
+                  rho = rho) %>%
+  filter(!is.na(rho)) %>%
+  arrange(chr, pos)
+
+# Lay chromosomes end to end so the whole genome fits on one x-axis
+chr_len <- res %>% group_by(chr) %>%
+  summarise(len = max(pos), .groups = "drop") %>%
+  mutate(offset = cumsum(as.numeric(len)) - len)
+res <- res %>% inner_join(chr_len, by = "chr") %>%
+  mutate(bp_cum = pos + offset, high = rho > threshold)
+axis_df <- res %>% group_by(chr) %>%
+  summarise(center = (min(bp_cum) + max(bp_cum)) / 2, .groups = "drop")
+labels_df <- res %>% filter(gene_name %in% label_genes)
+
+p5 <- ggplot(res, aes(x = bp_cum, y = rho)) +
+  geom_hline(yintercept = 0, color = "grey60", linewidth = 0.3) +
+  geom_hline(yintercept = threshold, color = "#E07B00", linetype = "dashed", linewidth = 0.4) +
+  geom_point(data = filter(res, !high), color = "grey70", size = 0.6, alpha = 0.7) +
+  geom_point(data = filter(res, high),  color = "#F28E2B", size = 1.4) +
+  geom_text_repel(data = labels_df, aes(label = gene_name),
+                  size = 3.4, fontface = "italic", color = "black",
+                  min.segment.length = 0, box.padding = 0.5,
+                  nudge_y = 0.08, max.overlaps = Inf, seed = 1) +
+  scale_x_continuous(breaks = axis_df$center, labels = axis_df$chr,
+                     expand = expansion(mult = 0.01)) +
+  scale_y_continuous(limits = c(min(-0.2, min(res$rho)), 1)) +
+  labs(title = "Copy number vs expression correlation across the genome (TCGA-GBM)",
+       subtitle = paste0(nrow(res), " genes, ", length(patients), " primary tumors; orange = Spearman rho > ",
+                         threshold, " (", sum(res$high), " genes)"),
+       x = "Chromosome", y = "Spearman correlation (CN vs expression)") +
+  theme_classic(base_size = 12) +
+  theme(panel.grid.major.y = element_line(color = "grey92"),
+        axis.text.x = element_text(size = 9))
+p5
+ggsave(file.path(output_dir, "Fig5_Spearman_genome.png"), p5, width = 12, height = 5, dpi = 300)
+
+cat(sum(res$high), "genes with rho >", threshold, "\n")
+```
+
+## Figure 6: Survival association of the high-priority genes
+
+Age-adjusted Cox model for each of the 54 genes. The forest plot shows the 10 genes with the smallest p-values.
+
+```{r fig6_cox}
+gbm_maf <- maf_object
+
+cat("MAF tumor samples:", nrow(maftools::getSampleSummary(gbm_maf)), "\n")
+cat("Top genes:\n")
+print(head(maftools::getGeneSummary(gbm_maf), 5))
+
+png(file.path(output_dir, "GBM_Top20_Oncoplot.png"),
+    width = 14, height = 8, units = "in", res = 300)
+maftools::oncoplot(
+  maf = gbm_maf,
+  top = 20,
+  fontSize = 0.8,
+  titleText = "Top 20 Most Frequently Mutated Genes in Glioblastoma",
+  titleFontSize = 1.5
+)
+dev.off()
+
+maftools::oncoplot(maf = gbm_maf, top = 20, fontSize = 0.8)
+
+high_priority_genes <- c(
+  "CDKN2A-DT", "CDKN2A", "KLHL9", "MTAP", "CDKN2B", "CDKN2B-AS1",
+  "AL449423.1", "LYPD9P", "AC138649.3", "FRG1FP", "FRG1GP",
+  "RN7SL120P", "MLLT3", "FOCAD", "AC012313.6", "MAPK12",
+  "IFNA20P", "DMRTA1", "AL109917.1", "CCDC77", "RCL1",
+  "CR589904.2", "KLLN", "RPS8P10", "AL359922.2", "CFL1P1",
+  "AC007406.4", "MIR4754", "AL160396.2", "ATAD1", "KDM5A",
+  "PLAA", "ERVFRD-3", "AL022328.2", "APTX", "UBAP2", "IFT74",
+  "PPP6R2", "AL157937.1", "RPS5", "SCX", "HAUS6", "PTEN",
+  "AC138776.1", "SMU1", "NEK2P2", "AP001999.2", "AC091874.1",
+  "GPALPP1", "AC131212.4", "CNTLN", "PANK4", "U62317.2",
+  "AL513477.1"
+)
+stopifnot(length(high_priority_genes) == 54,
+          !anyDuplicated(high_priority_genes))
+
+# Clinical data (live public GDC query)
+clinical_data <- GDCquery_clinic(project = "TCGA-GBM", type = "clinical")
+
+survival_data <- clinical_data %>%
+  transmute(
+    patient_id = substr(bcr_patient_barcode, 1, 12),
+    vital_status = tolower(trimws(as.character(vital_status))),
+    days_to_death = suppressWarnings(as.numeric(days_to_death)),
+    days_to_last_follow_up = suppressWarnings(as.numeric(days_to_last_follow_up)),
+    age = suppressWarnings(as.numeric(age_at_index))
+  ) %>%
+  mutate(
+    event = case_when(vital_status == "dead" ~ 1L,
+                      vital_status == "alive" ~ 0L,
+                      TRUE ~ NA_integer_),
+    survival_days = if_else(event == 1L, days_to_death,
+                            days_to_last_follow_up)
+  ) %>%
+  filter(!is.na(patient_id), !is.na(event),
+         !is.na(survival_days), survival_days > 0) %>%
+  distinct(patient_id, .keep_all = TRUE)
+
+rna_cache <- file.path(data_dir, "GBM_primary_STAR_transcriptomic.rds")
+if (file.exists(rna_cache)) {
+  transcriptomic <- readRDS(rna_cache)
+} else {
+  rna_query <- GDCquery(
+    project = "TCGA-GBM",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor"
+  )
+  GDCdownload(rna_query, method = "api", files.per.chunk = 10,
+              directory = data_dir)
+  transcriptomic <- GDCprepare(query = rna_query, directory = data_dir)
+  saveRDS(transcriptomic, rna_cache)
+}
+
+stopifnot("tpm_unstrand" %in% assayNames(transcriptomic))
+rna_tpm <- assay(transcriptomic, "tpm_unstrand")
+gene_names <- as.character(rowData(transcriptomic)$gene_name)
+
+# Retain only primary-tumor samples 
+primary <- substr(colnames(rna_tpm), 14, 15) == "01"
+rna_tpm_primary <- rna_tpm[, primary, drop = FALSE]
+primary_patient_ids <- substr(colnames(rna_tpm_primary), 1, 12)
+
+rna_tpm_patient <- sapply(unique(primary_patient_ids), function(id) {
+  rowMeans(rna_tpm_primary[, primary_patient_ids == id, drop = FALSE],
+           na.rm = TRUE)
+})
+
+matched_patients <- intersect(colnames(rna_tpm_patient), survival_data$patient_id)
+survival_matched <- survival_data %>%
+  filter(patient_id %in% matched_patients) %>%
+  arrange(match(patient_id, matched_patients))
+stopifnot(identical(survival_matched$patient_id, matched_patients))
+
+# Match gene symbols to the expression matrix
+gene_indices <- match(high_priority_genes, gene_names)
+if (anyNA(gene_indices)) {
+  stop("High-priority genes absent from RNA data: ",
+       paste(high_priority_genes[is.na(gene_indices)], collapse = ", "))
+}
+high_priority_expression <- log2(
+  rna_tpm_patient[gene_indices, matched_patients, drop = FALSE] + 1
+)
+rownames(high_priority_expression) <- high_priority_genes
+stopifnot(identical(colnames(high_priority_expression),
+                    survival_matched$patient_id))
+
+cat("Matched patients:", nrow(survival_matched), "\n")
+cat("Deaths:", sum(survival_matched$event == 1L), "\n")
+
+#one age-adjusted Cox model per gene
+cox_results <- lapply(rownames(high_priority_expression), function(gene) {
+  model_data <- data.frame(
+    survival_days = survival_matched$survival_days,
+    event = survival_matched$event,
+    age = survival_matched$age,
+    expression = as.numeric(high_priority_expression[gene, ])
+  )
+  model_data <- model_data[complete.cases(model_data) &
+                             is.finite(model_data$expression) &
+                             is.finite(model_data$age), , drop = FALSE]
+
+  if (nrow(model_data) < 30 || sum(model_data$event == 1L) < 10 ||
+      !is.finite(sd(model_data$expression)) || sd(model_data$expression) == 0) {
+    return(NULL)
+  }
+
+  # unscaled expression mean and SD for the left visual panel
+  expression_mean <- mean(model_data$expression)
+  expression_sd <- sd(model_data$expression)
+  model_data$expression <- as.numeric(scale(model_data$expression))
+  fit <- tryCatch(
+    survival::coxph(Surv(survival_days, event) ~ expression + age,
+                   data = model_data),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) return(NULL)
+  s <- summary(fit)
+  data.frame(
+    gene = gene,
+    n = nrow(model_data),
+    deaths = sum(model_data$event == 1L),
+    mean_expression = expression_mean,
+    expression_sd = expression_sd,
+    HR = s$coefficients["expression", "exp(coef)"],
+    lower_CI = s$conf.int["expression", "lower .95"],
+    upper_CI = s$conf.int["expression", "upper .95"],
+    p_value = s$coefficients["expression", "Pr(>|z|)"]
+  )
+})
+cox_results <- dplyr::bind_rows(cox_results) %>%
+  mutate(adjusted_p = p.adjust(p_value, method = "BH"))
+
+plot_data <- cox_results %>%
+  filter(is.finite(HR), is.finite(lower_CI), is.finite(upper_CI),
+         is.finite(p_value)) %>%
+  arrange(p_value) %>%
+  slice_head(n = 10) %>%
+  mutate(gene = factor(gene, levels = rev(gene)))
+
+stopifnot(nrow(plot_data) == 10)
+cat("Genes with BH/FDR < 0.05:",
+    sum(cox_results$adjusted_p < 0.05, na.rm = TRUE), "\n")
+
+gene_order <- levels(plot_data$gene)
+
+# left panel: Mean log2(TPM+1) gene expression +/- one gene-specific SD
+sd_panel <- ggplot(plot_data, aes(x = mean_expression, y = gene)) +
+  geom_segment(
+    aes(x = mean_expression - expression_sd,
+        xend = mean_expression + expression_sd, yend = gene),
+    linewidth = 1.3, color = "#70A5D8"
+  ) +
+  geom_point(size = 3, color = "#245B91") +
+  scale_y_discrete(limits = gene_order, drop = FALSE) +
+  labs(x = "Gene expression, log2(TPM + 1) (mean +/- 1 SD)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(),
+        plot.margin = margin(5, 3, 5, 8))
+
+# right panel: Hazard ratio and its 95% CI per 1 gene-specific expression SD
+hr_panel <- ggplot(plot_data, aes(x = HR, y = gene)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbar(aes(xmin = lower_CI, xmax = upper_CI),
+                orientation = "y", width = 0.2, color = "gray40") +
+  geom_point(size = 3, color = "#777777") +
+  scale_y_discrete(limits = gene_order, drop = FALSE) +
+  labs(x = "Hazard ratio per 1-SD increase", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+        plot.margin = margin(5, 8, 5, 3))
+
+draw_combined_plot <- function() {
+  grid::grid.newpage()
+  grid::pushViewport(grid::viewport(layout = grid::grid.layout(
+    3, 2, heights = grid::unit(c(0.12, 0.10, 0.78), "null"),
+    widths = grid::unit(c(0.43, 0.57), "null")
+  )))
+  grid::grid.text(
+    "Top 10 Genes Most Strongly Associated with GBM Survival",
+    gp = grid::gpar(fontsize = 18, fontface = "bold"),
+    vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 1:2)
+  )
+  grid::grid.text(
+    "Gene Expression Variability",
+    gp = grid::gpar(fontsize = 13, fontface = "bold"),
+    vp = grid::viewport(layout.pos.row = 2, layout.pos.col = 1)
+  )
+  grid::grid.text(
+    "Survival Association",
+    gp = grid::gpar(fontsize = 13, fontface = "bold"),
+    vp = grid::viewport(layout.pos.row = 2, layout.pos.col = 2)
+  )
+  print(sd_panel,
+        vp = grid::viewport(layout.pos.row = 3, layout.pos.col = 1),
+        newpage = FALSE)
+  print(hr_panel,
+        vp = grid::viewport(layout.pos.row = 3, layout.pos.col = 2),
+        newpage = FALSE)
+  grid::popViewport()
+}
+
+draw_combined_plot()
+png(file.path(output_dir, "GBM_Cox_Forest_Plot_With_SD.png"),
+    width = 13, height = 7, units = "in", res = 300)
+draw_combined_plot()
+dev.off()
+```
+
+## Figure 7: Drug connections for the high-priority genes
+
+Looks up each gene in the Drug-Gene Interaction Database (DGIdb) and counts the drugs linked to it.
+
+```{r fig7_dgidb}
+project_dir <- normalizePath(getwd(), winslash = "/")
+
+
+# List of high priority genes. Orignially the genes were read from a CSV file but they have been hardcoded to this for the sake of grading. 
+gene_names <- c(
+  "CDKN2A-DT", "CDKN2A", "KLHL9", "MTAP", "CDKN2B", "CDKN2B-AS1",
+  "AL449423.1", "LYPD9P", "AC138649.3", "FRG1FP", "FRG1GP", "RN7SL120P",
+  "MLLT3", "FOCAD", "AC012313.6", "MAPK12", "IFNA20P", "DMRTA1",
+  "AL109917.1", "CCDC77", "RCL1", "CR589904.2", "KLLN", "RPS8P10",
+  "AL359922.2", "CFL1P1", "AC007406.4", "MIR4754", "AL160396.2", "ATAD1",
+  "KDM5A", "PLAA", "ERVFRD-3", "AL022328.2", "APTX", "UBAP2",
+  "IFT74", "PPP6R2", "AL157937.1", "RPS5", "SCX", "HAUS6",
+  "PTEN", "AC138776.1", "SMU1", "NEK2P2", "AP001999.2", "AC091874.1",
+  "GPALPP1", "AC131212.4", "CNTLN", "PANK4", "U62317.2", "AL513477.1"
+)
+
+#Setting up each DGIdb drug to give name, interaction score etc
+dgidb_query <- '
+query($names: [String!]!) {
+  genes(names: $names) {
+    nodes {
+      name
+      interactions {
+        drug { name conceptId approved }
+        interactionScore
+        interactionTypes { type directionality }
+        sources { sourceDbName }
+      }
+    }
+  }
+}'
+
+#Step 1: turn one drug interaction into one table row so it can be used to make graphs. 
+make_row <- function(gene_name, ix) {
+  types <- unlist(lapply(ix$interactionTypes, function(t) t$type))
+  srcs  <- unlist(lapply(ix$sources, function(s) s$sourceDbName))
+  score <- ifelse(is.null(ix$interactionScore), NA, ix$interactionScore)
+
+  data.frame(
+    gene = gene_name,
+    drug = ix$drug$name,
+    approved = isTRUE(ix$drug$approved),
+    interaction_types = paste(types, collapse = "; "),
+    interaction_score = score,
+    sources = paste(srcs, collapse = "; "),
+    stringsAsFactors = FALSE
+  )
+}
+
+# Step 2: ask DGIdb about ONE batch of genes
+query_batch <- function(batch) {
+  # tryCatch: if the DGIdb website is down, skip this batch instead of crashing
+  res <- tryCatch(
+    POST("https://dgidb.org/api/graphql",
+         body = list(query = dgidb_query, variables = list(names = batch)),
+         encode = "json"),
+    error = function(e) NULL
+  )
+  if (is.null(res) || http_error(res)) {
+    warning("DGIdb request failed for one batch; skipping it")
+    return(list())
+  }
+
+  nodes <- content(res, as = "parsed")$data$genes$nodes
+  rows <- list()
+  for (node in nodes) {
+    for (ix in node$interactions) {
+      rows[[length(rows) + 1]] <- make_row(node$name, ix)
+    }
+  }
+  rows
+}
+
+#loop through all the genes
+chunk <- 25
+all_rows <- list()
+
+for (i in seq(1, length(gene_names), by = chunk)) {
+  end <- min(i + chunk - 1, length(gene_names))
+  batch <- gene_names[i:end]
+  all_rows <- c(all_rows, query_batch(batch))
+}
+
+# combine interactions into one table
+if (length(all_rows) == 0) {
+  stop("No interactions returned. Check gene matching before interpreting this.")
+}
+
+dg <- bind_rows(all_rows)
+
+# Sort by score
+dg <- dg %>%
+  arrange(desc(interaction_score))
+
+# identify input symbols absent from returned interactions
+missing <- data.frame(
+  gene_name = setdiff(gene_names, dg$gene)
+)
+
+# Save both tables
+write.csv(dg, "drug_mapping_dgidb.csv", row.names = FALSE)
+write.csv(missing, "genes_without_hits.csv", row.names = FALSE)
+
+# display summary and first results
+cat(sprintf(
+  "%d input genes; %d returned gene symbols; %d interaction rows\n",
+  length(gene_names), n_distinct(dg$gene), nrow(dg)
+))
+
+
+#counts how many drugs are connected to each gene
+drug_counts <- dg %>%
+  group_by(gene) %>%
+  summarise(
+    n_drugs = n_distinct(drug, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+#making a ggplot with only genes that have associated drugs
+library(ggplot2)
+ggplot(filter(drug_counts, n_drugs > 0),
+       aes(x = n_drugs,
+           y = reorder(gene, n_drugs))) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = n_drugs), hjust = -0.2) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "DGIdb drug connections",
+    x = "Number of distinct drugs",
+    y = "High Priority Genes"
+  ) +
+  theme_minimal()
+
+ggsave(
+  "drug_connections.png",
+  width = 10,
+  height = 7,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Keep the information needed to review each connection
+review_table <- dg %>%
+  select(gene, drug, interaction_types, approved, sources) %>%
+  distinct() %>%
+  arrange(gene, drug)
+
+write.csv(
+  review_table,
+  "drug_connection_review.csv",
+  row.names = FALSE
+)
+
+# Rank genes by number of distinct drugs
+ranked_genes <- drug_counts %>%
+  filter(n_drugs > 0) %>%
+  arrange(desc(n_drugs), desc(gene))
+
+# Check which genes are in positions 4–8
+selected_genes <- ranked_genes %>%
+  slice(4:8)
+
+selected_genes
+
+# List their drugs, one row per gene–drug pair
+selected_drugs <- dg %>%
+  filter(gene %in% selected_genes$gene) %>%
+  distinct(gene, drug) %>%
+  arrange(gene, drug)
+
+print(selected_drugs)
+
+readable_list <- selected_drugs %>%
+  arrange(gene, drug) %>%
+  group_by(gene) %>%
+  summarise(
+    n_drugs = n_distinct(drug),
+    drugs = paste(unique(drug), collapse = ", "),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  readable_list,
+  col.names = c("Gene", "Number of drugs", "Connected drugs"),
+  row.names = FALSE,
+  align = c("l", "c", "l")
+)
+
+write.csv(
+  readable_list,
+  "gene_drug_table.csv",
+  row.names = FALSE
+)
+```
+

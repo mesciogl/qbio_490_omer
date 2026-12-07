@@ -1,6 +1,10 @@
 ### Mac Stuff
 .Icon
 .DS_Store
+HEAD
+
+
+ 5ce1e0759430d36fea148d3ea3b003562a3341f3
 ### TCGA Data
 GDCdata
 MANIFEST*
